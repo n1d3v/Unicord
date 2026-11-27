@@ -53,3 +53,4 @@ Unicord is licensed under the [MIT License](LICENSE).
 ## Acknowledgements
  - [DSharpPlus](https://github.com/DSharpPlus/DSharpPlus) Contributors, for providing a wonderful base on which I've built much of this
  - Any member of my personal Discord server who's given me any tips, feedback or guidance! <3
+
