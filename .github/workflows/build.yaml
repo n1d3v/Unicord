@@ -1,125 +1,100 @@
-# This workflow will build, sign, and package a WinUI 3 MSIX desktop application
-# built on .NET.
-
 name: Build
 
 on:
   push:
-    branches: [ redesign ]
+    branches: [redesign]
   pull_request:
-    branches: [ redesign ]
+    branches: [redesign]
+
+permissions:
+  contents: read
 
 jobs:
-
   build:
-
-    strategy:
-      matrix:
-        configuration: [Release]
-
-    runs-on: windows-latest
-
+    # The UWP projects target Windows SDK 10.0.22621.0.
+    runs-on: windows-2022
     env:
-      Solution_Name: Unicord.sln
-      Project_Name: Unicord.Universal.Package
-      Project_Name_2: Unicord.Universal
-      ProjectFile_Name: Unicord.Universal.Package/Unicord.Universal.Package.wapproj
-      BackgroundProjectFile_Name: Unicord.Universal.Background/Unicord.Universal.Background.csproj
+      PACKAGE_DIR: ${{ github.workspace }}/AppPackages
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-      with:
-        submodules: recursive
-        fetch-depth: 0
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
 
-    # Add  MSBuild to the PATH: https://github.com/microsoft/setup-msbuild
-    - name: Setup MSBuild.exe
-      uses: microsoft/setup-msbuild@v2
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
 
-    # Restore the application to populate the obj folder with RuntimeIdentifiers
-    - name: Restore NuGet Packages
-      run: |
-        msbuild $env:Solution_Name /t:Restore /p:Configuration=$env:Configuration /p:RuntimeIdentifier=win-x86
-        msbuild $env:Solution_Name /t:Restore /p:Configuration=$env:Configuration /p:RuntimeIdentifier=win-x64
-        msbuild $env:Solution_Name /t:Restore /p:Configuration=$env:Configuration /p:RuntimeIdentifier=win-arm
-      env:
-        Configuration: ${{ matrix.configuration }}
+      - name: Set package version
+        id: version
+        run: |
+          $manifestPath = (Resolve-Path 'Unicord.Universal.Package/Package.appxmanifest').Path
+          $manifest = [System.Xml.XmlDocument]::new()
+          $manifest.Load($manifestPath)
 
-    # - name: Build Background Task
-    #   run: |
-    #     msbuild $env:BackgroundProjectFile_Name /p:Configuration=$env:Configuration /p:TargetFramework=net472 /p:RuntimeIdentifier=win-x86
-    #     msbuild $env:BackgroundProjectFile_Name /p:Configuration=$env:Configuration /p:TargetFramework=net472 /p:RuntimeIdentifier=win-x64
-    #     msbuild $env:BackgroundProjectFile_Name /p:Configuration=$env:Configuration /p:TargetFramework=net472 /p:RuntimeIdentifier=win-arm
-    #   env:
-    #     Configuration: ${{ matrix.configuration }}
+          $identity = $manifest.GetElementsByTagName('Identity', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')[0]
+          $version = [Version]::Parse($identity.GetAttribute('Version'))
+          $commitDate = [DateTimeOffset]::Parse((git show -s --format=%cI)).UtcDateTime
+          $revision = ($commitDate.Day - 1) * 1440 + $commitDate.Hour * 60 + $commitDate.Minute
+          $packageVersion = [Version]::new($version.Major, $version.Minor, $version.Build, $revision)
+          $identity.SetAttribute('Version', $packageVersion.ToString())
+          $manifest.Save($manifestPath)
+          "package=$packageVersion" >> $env:GITHUB_OUTPUT
 
-    # Decode the base 64 encoded pfx and save the Signing_Certificate
-    - name: Load Certificate
-      run: |
-        $pfx_cert_byte = [System.Convert]::FromBase64String("${{ secrets.BASE64_ENCODED_PFX }}")
-        $certificatePath = "GitHubActionsWorkflow.pfx"
-        [IO.File]::WriteAllBytes("$env:Project_Name/$certificatePath", $pfx_cert_byte)
-        [IO.File]::WriteAllBytes("$env:Project_Name_2/$certificatePath", $pfx_cert_byte)
+      - name: Build Release app bundle
+        env:
+          APPX_CERTIFICATE: ${{ secrets.BASE64_ENCODED_PFX }}
+          APPX_CERTIFICATE_THUMBPRINT: ${{ secrets.PFX_THUMBPRINT }}
+        run: |
+          $packageDir = $env:PACKAGE_DIR.Replace('\', '/') + '/'
+          $buildArguments = @(
+            'Unicord.sln'
+            '/restore'
+            '/t:Unicord_Universal_Package'
+            '/p:Configuration=Release'
+            '/p:Platform=x64'
+            '/p:AppxBundle=Always'
+            '/p:AppxBundlePlatforms=x86|x64|ARM'
+            '/p:UapAppxPackageBuildMode=SideloadOnly'
+            "/p:AppxPackageDir=$packageDir"
+          )
 
-    - name: Adjust Package Version
-      run: |
-        $appx = 'http://schemas.microsoft.com/appx/manifest/foundation/windows10'
-        $file = (Resolve-Path "$env:Project_Name/Package.appxmanifest")
-        $xml = [System.Xml.XmlDocument]::new()
-        $xml.Load($file)
+          $certificatePath = Join-Path $env:RUNNER_TEMP 'Unicord-CI.pfx'
+          try {
+            if ($env:APPX_CERTIFICATE) {
+              [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:APPX_CERTIFICATE))
+              $buildArguments += @(
+                '/p:AppxPackageSigningEnabled=true'
+                "/p:PackageCertificateKeyFile=$certificatePath"
+                "/p:PackageCertificateThumbprint=$env:APPX_CERTIFICATE_THUMBPRINT"
+              )
+            } else {
+              $buildArguments += '/p:AppxPackageSigningEnabled=false'
+            }
 
-        $nsmgr = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
-        $nsmgr.AddNamespace("appx", $appx);
+            msbuild @buildArguments
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path -LiteralPath $certificatePath) {
+              Remove-Item -LiteralPath $certificatePath
+            }
+          }
 
-        # adjust package version
-        $node = $xml.GetElementsByTagName("Identity", $appx)[0]
-        $version = [System.Version]::Parse($node.GetAttribute("Version"))
+          $bundle = Get-ChildItem -LiteralPath $packageDir -Recurse -File -Include '*.appxbundle', '*.msixbundle'
+          if (-not $bundle) {
+            throw "MSBuild did not produce an app bundle in $packageDir"
+          }
 
-        if ($env:Version -ne "Store") {
-          $commitDate = Get-Date (git show -s --format=%ci)
-          $epoch = ($commitDate - (Get-Date $commitDate.Date -Day 1))
-          $version = [System.Version]::new($version.Major, $version.Minor, $version.Build, $epoch.TotalMinutes);
-          $node.SetAttribute("Version", $version.ToString())
-        }
-
-        $xml.Save($file)
-
-        echo "Appx_Bundle_Version=$($version.ToString())" >> $env:GITHUB_ENV
-      env: 
-        Appx_Bundle_Version: ''
-        # Version: ${{ matrix.version }}
-        Version: ''
-
-    - name: Install legacy SDK (10.0.22621.2428)
-      run: |
-        echo Downloading...
-        curl -L https://go.microsoft.com/fwlink/?linkid=2250105 -o winsdksetup.exe
-        echo Installing...
-        ./winsdksetup.exe /features + /q
-        echo "Waiting for SDK to finish installing..."
-        Wait-Process -Name "winsdksetup"
-        echo Done!
-
-    # Create the app package by building and packaging the project
-    - name: Build App Packages
-      run: msbuild $env:Solution_Name /t:Unicord_Universal_Package /p:Configuration=$env:Configuration /p:UapAppxPackageBuildMode=$env:Appx_Package_Build_Mode /p:AppxBundle=$env:Appx_Bundle /p:AppxBundlePlatforms="x86|x64|ARM" /p:PackageCertificateKeyFile=GitHubActionsWorkflow.pfx /p:AppxPackageDir="$env:Appx_Package_Dir" /p:PackageCertificateThumbprint=$env:AppxThumbprint
-      env:
-        Appx_Bundle: Always
-        Appx_Package_Build_Mode: SideloadOnly
-        Appx_Package_Dir: Packages\
-        Configuration: ${{ matrix.configuration }}
-        AppxThumbprint: ${{ secrets.PFX_THUMBPRINT }}
-
-    # Remove the pfx
-    - name: Cleanup
-      run: Remove-Item -path Unicord.Universal.Package/GitHubActionsWorkflow.pfx
-
-    # Upload the MSIX package: https://github.com/marketplace/actions/upload-a-build-artifact
-    - name: Upload Appx Package
-      uses: actions/upload-artifact@v4
-      with:
-        # name: AppxPackage-${{ env.Appx_Bundle_Version }}-${{ matrix.configuration }}-${{ matrix.version }}
-        name: AppxPackage-${{ env.Appx_Bundle_Version }}-${{ matrix.configuration }}
-        path: |
-          ${{ env.Project_Name }}\\Packages
+      - name: Upload app bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: AppxPackage-${{ steps.version.outputs.package }}-Release
+          path: |
+            ${{ env.PACKAGE_DIR }}
+            !${{ env.PACKAGE_DIR }}/**/*.pfx
+          if-no-files-found: error
+          overwrite: true
